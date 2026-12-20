@@ -33,6 +33,8 @@ pub struct ObscuraJsRuntime {
     /// construction. Lets a watchdog be armed from `&self` (the CDP dispatcher
     /// only holds `&Page` on the hot path) and is stable for the isolate's life.
     isolate_handle: IsolateHandle,
+    /// Shared with the ES-module loader so module fetches carry the page UA.
+    module_user_agent: Rc<RefCell<String>>,
 }
 
 /// Handle to an armed V8 execution watchdog (see [`ObscuraJsRuntime::arm_watchdog`]).
@@ -117,6 +119,7 @@ impl ObscuraJsRuntime {
         let state_clone = state.clone();
 
         let module_loader = Rc::new(ObscuraModuleLoader::with_proxy(base_url, proxy_url));
+        let module_user_agent = module_loader.user_agent.clone();
 
         let mut runtime = JsRuntime::new(RuntimeOptions {
             extensions: vec![build_extension()],
@@ -124,6 +127,14 @@ impl ObscuraJsRuntime {
             startup_snapshot: Some(SNAPSHOT),
             ..Default::default()
         });
+
+        // ICU's data is loaded once V8 is initialized (first JsRuntime), so the
+        // TZ zone can be resolved now. Then make this isolate drop any cached
+        // zone; Skip keeps ICU's default instead of re-asking the OS.
+        crate::timezone::apply_tz_env_once();
+        runtime
+            .v8_isolate()
+            .date_time_configuration_change_notification(deno_core::v8::TimeZoneDetection::Skip);
 
         runtime.op_state().borrow_mut().put(state_clone);
 
@@ -142,6 +153,7 @@ impl ObscuraJsRuntime {
             object_store: HashMap::new(),
             object_counter: 0,
             isolate_handle,
+            module_user_agent,
         }
     }
 
@@ -223,6 +235,8 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_user_agent(&mut self, ua: &str) {
+        *self.module_user_agent.borrow_mut() = ua.to_string();
+        self.state.borrow_mut().user_agent = Some(ua.to_string());
         let escaped = ua.replace('\\', "\\\\").replace('\'', "\\'");
         let _ = self.runtime.execute_script(
             "<set-ua>",
@@ -2690,5 +2704,108 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, serde_json::json!(["menu", "true"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn streams_controller_fed_pipe_through_text_codecs() {
+        // React Router's turbo-stream hydration: a ReadableStream fed later
+        // through its controller, piped through TextEncoderStream.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .call_function_on(
+                r#"async () => {
+                    let ctrl;
+                    const s = new ReadableStream({ start(c) { ctrl = c; } })
+                        .pipeThrough(new TextEncoderStream())
+                        .pipeThrough(new TextDecoderStream());
+                    setTimeout(() => { ctrl.enqueue('h\u00e9'); ctrl.enqueue('llo'); ctrl.close(); }, 0);
+                    const reader = s.getReader();
+                    let out = '';
+                    for (;;) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        out += value;
+                    }
+                    return out;
+                }"#,
+                None,
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!("h\u{e9}llo"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn streams_decoder_joins_split_utf8_and_tee_pull() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .call_function_on(
+                r#"async () => {
+                    const bytes = new TextEncoder().encode('\u20ac!');
+                    const src = ReadableStream.from([bytes.slice(0, 1), bytes.slice(1, 2), bytes.slice(2)]);
+                    const [a, b] = src.tee();
+                    const collect = async (st) => { let o = ''; for await (const c of st) o += c; return o; };
+                    const dec = await collect(a.pipeThrough(new TextDecoderStream()));
+                    let n = 0;
+                    for await (const c of b) n += c.length;
+                    return [dec, n];
+                }"#,
+                None,
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!(["\u{20ac}!", 4]));
+    }
+
+    #[test]
+    fn attributes_map_is_live_and_rel_reflects() {
+        let mut rt = setup_runtime(r#"<link id="l" rel="Stylesheet" href="/a.css" data-x="1">"#);
+        let result = rt
+            .evaluate(
+                r#"
+                const el = document.getElementById('l');
+                const rel = el.rel;
+                el.rel = 'preload';
+                const relAttr = el.getAttribute('rel');
+                const attrs = el.attributes;
+                const before = attrs.length;
+                let spins = 0;
+                while (attrs.length && spins < 100) { el.removeAttributeNode(attrs[0]); spins++; }
+                return [rel, relAttr, before, attrs.length, spins, el.attributes === attrs];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["Stylesheet", "preload", 4, 0, 4, true]));
+    }
+
+    #[test]
+    fn btoa_atob_use_latin1_binary_strings() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"
+                const bin = String.fromCharCode(0, 0x80, 0xff, 0x41);
+                let threw = '';
+                try { btoa('\u20ac'); } catch (e) { threw = e.name; }
+                return [btoa(bin), atob(btoa(bin)) === bin, atob(' QU\nI= '), threw];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["AID/QQ==", true, "AB", "InvalidCharacterError"]));
+    }
+
+    #[test]
+    fn module_loader_shares_user_agent_with_runtime() {
+        let mut rt = ObscuraJsRuntime::with_base_url("https://example.com/");
+        assert_eq!(
+            *rt.module_user_agent.borrow(),
+            crate::module_loader::DEFAULT_MODULE_USER_AGENT
+        );
+        rt.set_user_agent("TestUA/1.0");
+        assert_eq!(*rt.module_user_agent.borrow(), "TestUA/1.0");
     }
 }
