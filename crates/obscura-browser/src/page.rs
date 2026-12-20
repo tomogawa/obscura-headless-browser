@@ -198,6 +198,14 @@ pub struct Page {
     /// #408): they fire only for requests this page drives and die with it.
     /// Arc because the JS runtime state holds a second handle for fetch()/XHR.
     callbacks: Arc<CallbackRegistry>,
+    /// localStorage / sessionStorage per origin, kept across navigations in
+    /// this tab. The JS realm is rebuilt on every navigation, so without this
+    /// an OAuth PKCE flow (app -> IdP -> app) loses its code verifier.
+    web_storage: std::collections::HashMap<String, serde_json::Value>,
+    /// Origin of the current JS realm, recorded when it is created. Not read
+    /// from location: `location.href = x` updates the virtual URL before the
+    /// navigation runs, so the old realm already reports the new origin.
+    realm_origin: Option<String>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -250,8 +258,45 @@ impl Page {
             intercept_tx: None,
             preload_scripts: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
+            web_storage: std::collections::HashMap::new(),
+            realm_origin: None,
             #[cfg(feature = "stealth")]
             stealth_client,
+        }
+    }
+
+    /// Save the current realm's localStorage and sessionStorage under its origin.
+    fn save_web_storage(&mut self) {
+        let Some(js) = &mut self.js else { return };
+        let snap = js.evaluate(
+            "(function(){try{var g=function(s){var r={};try{for(var i=0;i<s.length;i++){var k=s.key(i);r[k]=s.getItem(k);}}catch(e){}return r;};\
+             return JSON.stringify({l:g(localStorage),s:g(sessionStorage)});}catch(e){return null;}})()",
+        );
+        let Some(origin) = self.realm_origin.take() else { return };
+        let Ok(serde_json::Value::String(s)) = snap else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return };
+        self.web_storage.insert(origin, v);
+    }
+
+    /// Restore saved storage for the current URL's origin into the new realm.
+    fn restore_web_storage(&mut self) {
+        let Some(url) = &self.url else { return };
+        let origin = url.origin().ascii_serialization();
+        // Opaque origins (about:, data:) serialize to "null"; never share them.
+        if origin == "null" {
+            self.realm_origin = None;
+            return;
+        }
+        self.realm_origin = Some(origin.clone());
+        let Some(saved) = self.web_storage.get(&origin) else { return };
+        let data = serde_json::to_string(saved).unwrap_or_default();
+        let Some(js) = &mut self.js else { return };
+        let script = format!(
+            "(function(d){{try{{for(var k in d.l)localStorage.setItem(k,d.l[k]);}}catch(e){{}}\
+             try{{for(var k in d.s)sessionStorage.setItem(k,d.s[k]);}}catch(e){{}}}})({data});"
+        );
+        if let Err(e) = js.execute_script("<restore-storage>", &script) {
+            tracing::debug!("restore web storage failed: {}", e);
         }
     }
 
@@ -289,6 +334,7 @@ impl Page {
         // attacker-controlled state, trigger a navigation, and then
         // run code in the next document's context.
         if self.js.is_some() {
+            self.save_web_storage();
             let _ = self.js.take();
         }
 
@@ -363,6 +409,7 @@ impl Page {
         rt.run_page_init();
 
         self.js = Some(rt);
+        self.restore_web_storage();
     }
 
     /// Resolve the document base URL per HTML spec:
