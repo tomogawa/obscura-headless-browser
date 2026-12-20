@@ -63,8 +63,13 @@ globalThis.removeEventListener = function(type, fn) {
 };
 globalThis.dispatchEvent = function(event) {
   if (!event) return true;
-  const handlers = globalThis.__windowListeners[event.type] || [];
-  for (const h of handlers) { try { h.call(globalThis, event); } catch(e) { console.error(e); } }
+  if (!event.target) event.target = globalThis;
+  event.currentTarget = globalThis;
+  const handlers = (globalThis.__windowListeners[event.type] || []).slice();
+  for (const h of handlers) {
+    try { h.call(globalThis, event); } catch(e) { console.error(e); }
+    if (event._immediatePropagationStopped) break;
+  }
   return !event.defaultPrevented;
 };
 
@@ -2605,8 +2610,21 @@ class Document extends Node {
   }
   dispatchEvent(event) {
     if (!event) return true;
+    if (!event.target) event.target = this;
+    event.currentTarget = this;
     const handlers = (this._listeners?.[event.type] || []).slice();
-    for (const h of handlers) { try { h.call(this, event); } catch(e) { console.error('document event error:', e); } }
+    for (const h of handlers) {
+      try { h.call(this, event); } catch(e) { console.error('document event error:', e); }
+      if (event._immediatePropagationStopped) break;
+    }
+    // The propagation path ends at window: a bubbling event reaches window
+    // listeners after document's (window.addEventListener('click'), keydown
+    // shortcuts, error reporters).
+    if (event.bubbles && !event._propagationStopped && this === globalThis.document
+        && typeof globalThis.dispatchEvent === 'function') {
+      event.currentTarget = globalThis;
+      globalThis.dispatchEvent(event);
+    }
     return !event.defaultPrevented;
   }
   createTreeWalker(root, whatToShow, filter) {
