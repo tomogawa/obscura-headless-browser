@@ -850,8 +850,22 @@ async fn op_fetch_url(
             }));
 
     if needs_preflight {
+        // Browsers send their User-Agent on the preflight too. CDNs/WAFs
+        // (CloudFront) reject a UA-less OPTIONS with a 403 that carries no
+        // CORS headers, which surfaced as "not allowed by
+        // Access-Control-Allow-Origin ''".
+        let preflight_ua = custom_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.clone())
+            .or_else(|| page_user_agent.clone())
+            .unwrap_or_else(|| {
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string()
+            });
         let preflight = client
             .request(reqwest::Method::OPTIONS, &url)
+            .header("User-Agent", preflight_ua)
+            .header("Accept", "*/*")
             .header("Origin", &page_origin)
             .header("Access-Control-Request-Method", method.as_str())
             .header(
