@@ -128,6 +128,14 @@ impl ObscuraJsRuntime {
             ..Default::default()
         });
 
+        // ICU's data is loaded once V8 is initialized (first JsRuntime), so the
+        // TZ zone can be resolved now. Then make this isolate drop any cached
+        // zone; Skip keeps ICU's default instead of re-asking the OS.
+        crate::timezone::apply_tz_env_once();
+        runtime
+            .v8_isolate()
+            .date_time_configuration_change_notification(deno_core::v8::TimeZoneDetection::Skip);
+
         runtime.op_state().borrow_mut().put(state_clone);
 
         runtime
