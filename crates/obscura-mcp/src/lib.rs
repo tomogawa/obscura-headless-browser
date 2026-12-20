@@ -277,6 +277,32 @@ fn handle_tools_list(id: Value) -> RpcResponse {
                 }
             },
             {
+                "name": "browser_upload_file",
+                "description": "Attach local files to an <input type=file> (fires input + change like a real selection). Pass `ref` OR `selector` (default: first input[type=file]) and absolute `paths`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "selector": { "type": "string" },
+                        "paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute local file paths" }
+                    },
+                    "required": ["paths"]
+                }
+            },
+            {
+                "name": "browser_save_url",
+                "description": "Download a resource as the page sees it (http(s) via page fetch with its session, data:, or blob: URLs) and write it to a local file. Returns size and content type.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Resource URL (absolute, relative, data: or blob:)" },
+                        "path": { "type": "string", "description": "Absolute destination file path" },
+                        "timeout": { "type": "number", "description": "Seconds (default 60)" }
+                    },
+                    "required": ["url", "path"]
+                }
+            },
+            {
                 "name": "browser_type",
                 "description": "Type text into an input element (appends to existing value). Pass `ref` (preferred) OR `selector`.",
                 "inputSchema": {
@@ -614,6 +640,8 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_snapshot" => tool_snapshot(args, state),
         "browser_click" => tool_click(args, state),
         "browser_fill" => tool_fill(args, state),
+        "browser_upload_file" => tool_upload_file(args, state),
+        "browser_save_url" => tool_save_url(args, state).await,
         "browser_type" => tool_type(args, state),
         "browser_press_key" => tool_press_key(args, state),
         "browser_select_option" => tool_select_option(args, state),
@@ -702,10 +730,37 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     page.navigate_with_wait(url, condition).await
         .map_err(|e| e.to_string())?;
 
+    // Let async app code run and follow JS redirects (SPA login flows set
+    // location.href after a fetch, which the load event does not cover).
+    for _ in 0..MAX_JS_REDIRECTS {
+        if !pump_page(state, NAVIGATE_SETTLE_MS).await? {
+            break;
+        }
+    }
+
+    let page = state.page_mut();
     let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
     // DOM changed — invalidate the ref table. Next snapshot will rebuild.
     state.interactive_refs.clear();
     Ok(summary)
+}
+
+const NAVIGATE_SETTLE_MS: u64 = 3_000;
+const MAX_JS_REDIRECTS: usize = 5;
+
+/// Drive the page's JS event loop for up to `max_ms` (timers, fetch/XHR
+/// callbacks), then follow a navigation queued by JS (location.href = ...).
+/// Between MCP calls nothing else pumps the loop, so without this in-flight
+/// requests started by the page never complete. Returns true if it navigated.
+async fn pump_page(state: &mut BrowserState, max_ms: u64) -> Result<bool, String> {
+    let page = state.page_mut();
+    page.settle(max_ms).await;
+    let navigated = page.process_pending_navigation().await
+        .map_err(|e| e.to_string())?;
+    if navigated {
+        state.interactive_refs.clear();
+    }
+    Ok(navigated)
 }
 
 fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -770,7 +825,7 @@ fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, String> {
         r#"(function(){{
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
-            el.value = {val};
+            __obscura_setValue(el, {val});
             el.dispatchEvent(new Event("input", {{bubbles:true}}));
             el.dispatchEvent(new Event("change", {{bubbles:true}}));
             return "ok";
@@ -787,6 +842,149 @@ fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     }
 }
 
+fn guess_mime(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+fn tool_upload_file(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    use base64::Engine as _;
+    let selector = if args.get("ref").is_some() || args.get("selector").is_some() {
+        resolve_target(args, state)?
+    } else {
+        "input[type=file]".to_string()
+    };
+    let paths: Vec<String> = args.get("paths").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return Err("Missing paths parameter".into());
+    }
+    let mut specs = Vec::with_capacity(paths.len());
+    let mut total = 0usize;
+    for p in &paths {
+        let bytes = std::fs::read(p).map_err(|e| format!("cannot read '{p}': {e}"))?;
+        total += bytes.len();
+        let name = std::path::Path::new(p).file_name()
+            .and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        specs.push(json!({
+            "name": name,
+            "type": guess_mime(p),
+            "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        }));
+    }
+    let js = format!(
+        r#"(function(){{
+            var el = document.querySelector({sel});
+            if (!el) return "error:element not found";
+            if (String(el.type).toLowerCase() !== "file") return "error:not a file input";
+            globalThis.__obscura_setInputFiles(el, {specs});
+            return "ok:" + (el.files ? el.files.length : 0);
+        }})()"#,
+        sel = serde_json::to_string(&selector).unwrap(),
+        specs = serde_json::to_string(&specs).unwrap(),
+    );
+    let result = state.page_mut().evaluate(&js);
+    match result.as_str() {
+        Some(s) if s.starts_with("ok:") => Ok(format!(
+            "Attached {} file(s) ({} bytes) to '{selector}'", &s[3..], total
+        )),
+        Some(s) if s.starts_with("error:") => Err(format!("{}: {selector}", &s[6..])),
+        _ => Err(format!("Upload failed on '{selector}'")),
+    }
+}
+
+async fn tool_save_url(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    use base64::Engine as _;
+    let url = args.get("url").and_then(Value::as_str).ok_or("Missing url parameter")?;
+    let path = args.get("path").and_then(Value::as_str).ok_or("Missing path parameter")?;
+    let timeout_secs = args.get("timeout").and_then(Value::as_f64).unwrap_or(60.0) as u64;
+
+    // Read in the page: blob: from the Blob registry, anything else through the
+    // page's own fetch (so cookies, CORS and the session apply). Async, so the
+    // result lands in a global that the loop below polls while pumping.
+    let start = format!(
+        r#"(function(){{
+            var u = {url};
+            globalThis.__obscura_save = {{ done: false }};
+            var toB64 = function(buf) {{
+                var b = new Uint8Array(buf), s = "", CH = 0x8000;
+                for (var i = 0; i < b.length; i += CH) s += String.fromCharCode.apply(null, b.subarray(i, i + CH));
+                return btoa(s);
+            }};
+            (async function() {{
+                var blob = u.indexOf("blob:") === 0 && globalThis.__blobObjects ? globalThis.__blobObjects[u] : null;
+                if (blob) {{
+                    return {{ done: true, status: 200, type: blob.type || "", b64: toB64(await blob.arrayBuffer()) }};
+                }}
+                var r = await fetch(u);
+                return {{ done: true, status: r.status, type: r.headers.get("content-type") || "", b64: toB64(await r.arrayBuffer()) }};
+            }})().then(function(v) {{ globalThis.__obscura_save = v; }},
+                      function(e) {{ globalThis.__obscura_save = {{ done: true, err: String(e && e.message || e) }}; }});
+            return "started";
+        }})()"#,
+        url = serde_json::to_string(url).unwrap(),
+    );
+    state.page_mut().evaluate(&start);
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+    let res = loop {
+        let v = state.page_mut().evaluate("JSON.stringify(globalThis.__obscura_save || null)");
+        if let Some(s) = v.as_str() {
+            if let Ok(obj) = serde_json::from_str::<Value>(s) {
+                if obj.get("done").and_then(Value::as_bool) == Some(true) {
+                    break obj;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Timeout downloading {url}"));
+        }
+        let page = state.page_mut();
+        page.settle(100).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    };
+    let _ = state.page_mut().evaluate("delete globalThis.__obscura_save");
+
+    if let Some(err) = res.get("err").and_then(Value::as_str) {
+        return Err(format!("Download failed: {err}"));
+    }
+    let status = res.get("status").and_then(Value::as_u64).unwrap_or(0);
+    let ctype = res.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    let b64 = res.get("b64").and_then(Value::as_str).unwrap_or("");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64)
+        .map_err(|e| format!("bad base64 from page: {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status} for {url} ({} bytes, {ctype})", bytes.len()));
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, &bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
+    Ok(format!("Saved {} bytes ({ctype}) to {path}", bytes.len()))
+}
+
 fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
     let text = args.get("text").and_then(Value::as_str)
@@ -796,7 +994,7 @@ fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, String> {
         r#"(function(){{
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
-            el.value = (el.value || "") + {txt};
+            __obscura_setValue(el, (el.value || "") + {txt});
             el.dispatchEvent(new Event("input", {{bubbles:true}}));
             return "ok";
         }})()"#,
@@ -903,6 +1101,7 @@ async fn tool_wait_for(args: &Value, state: &mut BrowserState) -> Result<String,
             return Err(format!("Timeout waiting for '{selector}'"));
         }
 
+        pump_page(state, tick_ms).await?;
         tokio::time::sleep(tokio::time::Duration::from_millis(tick_ms)).await;
         if tick_ms < 200 { tick_ms = (tick_ms * 2).min(200); }
     }
@@ -1207,6 +1406,7 @@ async fn tool_wait_for_text(args: &Value, state: &mut BrowserState) -> Result<St
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("Timeout waiting for text {needle:?}"));
         }
+        pump_page(state, tick_ms).await?;
         tokio::time::sleep(tokio::time::Duration::from_millis(tick_ms)).await;
         if tick_ms < 200 { tick_ms = (tick_ms * 2).min(200); }
     }
@@ -1329,7 +1529,7 @@ fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String, Stri
             _ => format!(r#"(function(){{
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
-                el.value = {val};
+                __obscura_setValue(el, {val});
                 el.dispatchEvent(new Event('input', {{bubbles:true}}));
                 el.dispatchEvent(new Event('change', {{bubbles:true}}));
                 return "ok";
