@@ -75,6 +75,14 @@ pub struct BrowserState {
     /// table is wiped on every navigation / tab switch and refilled on
     /// the next snapshot call.
     interactive_refs: HashMap<String, NodeId>,
+    /// Web storage of every origin seen in this session (and loaded from a
+    /// session file), `origin -> {l, s}`. Survives tab close; seeded into new
+    /// tabs so a restored login is visible wherever the agent navigates.
+    known_storage: HashMap<String, Value>,
+    /// `OBSCURA_SESSION_FILE`: when set, the session (cookies + storage) is
+    /// loaded from it at startup and written back after every tool call, so
+    /// a restarted server keeps its logins.
+    session_file: Option<std::path::PathBuf>,
 }
 
 impl BrowserState {
@@ -87,7 +95,152 @@ impl BrowserState {
             user_agent,
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
+            known_storage: HashMap::new(),
+            session_file: None,
         }
+    }
+
+    /// Enable session persistence from `OBSCURA_SESSION_FILE`, loading the
+    /// file if it exists. Used by the stdio and HTTP servers.
+    pub fn enable_session_file_from_env(&mut self) {
+        let Some(path) = std::env::var_os("OBSCURA_SESSION_FILE").filter(|p| !p.is_empty()) else { return };
+        let path = std::path::PathBuf::from(path);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) => {
+                    let n = self.apply_session_state(&v);
+                    tracing::info!("session restored from {} ({n} entries)", path.display());
+                }
+                Err(e) => tracing::warn!("ignoring unreadable session file {}: {e}", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!("cannot read session file {}: {e}", path.display()),
+        }
+        self.session_file = Some(path);
+    }
+
+    /// Cookies plus web storage of every origin seen, in the
+    /// `browser_storage_state` format.
+    fn collect_session_state(&mut self) -> Value {
+        let cookies: Vec<Value> = self.context.cookie_jar.get_all_cookies().iter().map(|c| json!({
+            "name": c.name,
+            "value": c.value,
+            "domain": c.domain,
+            "path": c.path,
+            "secure": c.secure,
+            "http_only": c.http_only,
+            "same_site": c.same_site,
+            "expires": c.expires,
+        })).collect();
+        // Older tabs first, active tab last so its live values win.
+        let active = self.active_tab.clone();
+        let mut ids: Vec<String> = self.tabs.keys().filter(|k| Some(*k) != active.as_ref()).cloned().collect();
+        ids.extend(active);
+        for id in ids {
+            if let Some(page) = self.tabs.get_mut(&id) {
+                self.known_storage.extend(page.web_storage_snapshot());
+            }
+        }
+        let to_pairs = |m: Option<&Value>| -> Vec<Value> {
+            m.and_then(Value::as_object)
+                .map(|o| o.iter().map(|(k, v)| json!([k, v])).collect())
+                .unwrap_or_default()
+        };
+        let mut origins: Vec<(&String, &Value)> = self.known_storage.iter().collect();
+        origins.sort_by(|a, b| a.0.cmp(b.0));
+        let origins: Vec<Value> = origins.into_iter().map(|(origin, v)| json!({
+            "origin": origin,
+            "localStorage": to_pairs(v.get("l")),
+            "sessionStorage": to_pairs(v.get("s")),
+        })).collect();
+        json!({ "cookies": cookies, "origins": origins })
+    }
+
+    /// Apply a `browser_storage_state` object: cookies into the jar, storage
+    /// into every tab (live realm now, other origins on navigation) and into
+    /// tabs opened later. Returns the number of entries applied.
+    fn apply_session_state(&mut self, s: &Value) -> u32 {
+        let mut applied = 0u32;
+        if let Some(cookies) = s.get("cookies").and_then(Value::as_array) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let parsed: Vec<obscura_net::CookieInfo> = cookies.iter().filter_map(|c| {
+                let expires = c.get("expires").and_then(Value::as_i64);
+                if matches!(expires, Some(e) if e > 0 && e <= now) {
+                    return None; // already expired
+                }
+                Some(obscura_net::CookieInfo {
+                    name: c.get("name")?.as_str()?.to_string(),
+                    value: c.get("value")?.as_str()?.to_string(),
+                    domain: c.get("domain")?.as_str()?.to_string(),
+                    path: c.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
+                    secure: c.get("secure").and_then(Value::as_bool).unwrap_or(false),
+                    http_only: c.get("http_only").and_then(Value::as_bool).unwrap_or(false),
+                    same_site: c.get("same_site").and_then(Value::as_str).unwrap_or("").to_string(),
+                    expires,
+                })
+            }).collect();
+            applied += parsed.len() as u32;
+            self.context.cookie_jar.set_cookies_from_cdp(parsed);
+        }
+        let mut storage: HashMap<String, Value> = HashMap::new();
+        if let Some(origins) = s.get("origins").and_then(Value::as_array) {
+            for entry in origins {
+                let Some(origin) = entry.get("origin").and_then(Value::as_str) else { continue };
+                if origin.is_empty() || origin == "null" {
+                    continue;
+                }
+                let mut area = |key: &str| -> serde_json::Map<String, Value> {
+                    let mut m = serde_json::Map::new();
+                    for pair in entry.get(key).and_then(Value::as_array).into_iter().flatten() {
+                        if let (Some(k), Some(v)) = (
+                            pair.get(0).and_then(Value::as_str),
+                            pair.get(1).and_then(Value::as_str),
+                        ) {
+                            m.insert(k.to_string(), Value::String(v.to_string()));
+                            applied += 1;
+                        }
+                    }
+                    m
+                };
+                let l = area("localStorage");
+                let ss = area("sessionStorage");
+                storage.insert(origin.to_string(), json!({ "l": l, "s": ss }));
+            }
+        }
+        if !storage.is_empty() {
+            for page in self.tabs.values_mut() {
+                page.import_web_storage(&storage);
+            }
+            self.known_storage.extend(storage);
+        }
+        applied
+    }
+
+    /// Write the session file, if enabled. Atomic (temp file + rename) so a
+    /// crash never leaves a truncated file.
+    fn persist_session(&mut self) {
+        let Some(path) = self.session_file.clone() else { return };
+        let state = self.collect_session_state();
+        let Ok(text) = serde_json::to_string(&state) else { return };
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+            tracing::warn!("cannot write session file {}: {e}", path.display());
+        }
+    }
+
+    /// Create a Page for a new tab, seeded with the session's known storage.
+    fn make_page(&self, name: String) -> Page {
+        let mut page = Page::new(name, self.context.clone());
+        if !self.known_storage.is_empty() {
+            page.import_web_storage(&self.known_storage);
+        }
+        page
     }
 
     /// Make sure there is at least one tab and return a &mut to the
@@ -98,7 +251,8 @@ impl BrowserState {
         if self.active_tab.is_none() {
             self.tab_counter += 1;
             let id = format!("tab-{}", self.tab_counter);
-            self.tabs.insert(id.clone(), Page::new("mcp-page".to_string(), self.context.clone()));
+            let page = self.make_page("mcp-page".to_string());
+            self.tabs.insert(id.clone(), page);
             self.active_tab = Some(id);
         }
         let id = self.active_tab.as_ref().unwrap().clone();
@@ -109,7 +263,8 @@ impl BrowserState {
     fn new_tab(&mut self) -> String {
         self.tab_counter += 1;
         let id = format!("tab-{}", self.tab_counter);
-        self.tabs.insert(id.clone(), Page::new(format!("mcp-{id}"), self.context.clone()));
+        let page = self.make_page(format!("mcp-{id}"));
+        self.tabs.insert(id.clone(), page);
         self.active_tab = Some(id.clone());
         self.interactive_refs.clear();
         id
@@ -177,6 +332,7 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
     let mut writer = stdout;
 
     let mut state = BrowserState::new(proxy, user_agent, stealth);
+    state.enable_session_file_from_env();
 
     loop {
         // MCP stdio transport: newline-delimited JSON (one message per line)
@@ -607,21 +763,26 @@ fn handle_tools_list(id: Value) -> RpcResponse {
             },
             {
                 "name": "browser_storage_state",
-                "description": "Export the full authentication / session state (cookies + localStorage + sessionStorage) as a JSON object. Save this to skip a login on a subsequent run via browser_set_storage_state.",
-                "inputSchema": { "type": "object", "properties": {} }
+                "description": "Export the full authentication / session state (cookies + localStorage + sessionStorage of every origin visited) as a JSON object. Save this to skip a login on a subsequent run via browser_set_storage_state. With `path`, writes it to that file instead of returning it (it holds session tokens).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File to write the state to; the state is then not returned" }
+                    }
+                }
             },
             {
                 "name": "browser_set_storage_state",
-                "description": "Restore session state previously returned by browser_storage_state. Pass the JSON object. Use to bring an authenticated session back without re-logging in.",
+                "description": "Restore session state previously returned by browser_storage_state, from the JSON object or a file. Use to bring an authenticated session back without re-logging in. Storage of other origins is applied when the page navigates there.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "state": {
                             "type": "object",
                             "description": "{cookies: [...], origins: [{origin, localStorage: [...], sessionStorage: [...]}]}"
-                        }
-                    },
-                    "required": ["state"]
+                        },
+                        "path": { "type": "string", "description": "File written by browser_storage_state (instead of state)" }
+                    }
                 }
             }
         ]
@@ -673,10 +834,15 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_tab_switch" => tool_tab_switch(args, state),
         "browser_tab_close" => tool_tab_close(args, state),
         "browser_search" => tool_search(args, state),
-        "browser_storage_state" => tool_storage_state(state),
+        "browser_storage_state" => tool_storage_state(args, state),
         "browser_set_storage_state" => tool_set_storage_state(args, state),
         _ => Err(format!("Unknown tool: {name}")),
     };
+
+    // Read-only tools cannot change cookies or storage.
+    if !matches!(name, "browser_storage_state" | "browser_network_requests" | "browser_console_messages" | "browser_tab_list") {
+        state.persist_session();
+    }
 
     match result {
         Ok(content) => RpcResponse::ok(id, json!({
@@ -1874,98 +2040,31 @@ fn tool_search(args: &Value, state: &mut BrowserState) -> Result<String, String>
 }
 
 /// Export full session state: cookies + localStorage + sessionStorage
-/// for every origin the page knows about. Agents stash this between
-/// runs to skip a login flow.
-fn tool_storage_state(state: &mut BrowserState) -> Result<String, String> {
-    let cookies: Vec<Value> = state.context.cookie_jar.get_all_cookies().iter().map(|c| json!({
-        "name": c.name,
-        "value": c.value,
-        "domain": c.domain,
-        "path": c.path,
-        "secure": c.secure,
-        "http_only": c.http_only,
-        "same_site": c.same_site,
-        "expires": c.expires,
-    })).collect();
-    // Pull localStorage + sessionStorage for the current page's origin.
-    let storage_js = r#"(function(){
-        var ls = [], ss = [];
-        try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); ls.push([k, localStorage.getItem(k)]); } } catch(e) {}
-        try { for (var j = 0; j < sessionStorage.length; j++) { var k2 = sessionStorage.key(j); ss.push([k2, sessionStorage.getItem(k2)]); } } catch(e) {}
-        return { origin: location.origin || '', localStorage: ls, sessionStorage: ss };
-    })()"#;
-    let storage = if state.active_tab.is_some() {
-        state.page_mut().evaluate(storage_js)
-    } else {
-        Value::Null
-    };
-    let origins = if storage.is_object() { vec![storage] } else { vec![] };
-    let out = json!({ "cookies": cookies, "origins": origins });
+/// for every origin the session has seen. Agents stash this between runs
+/// to skip a login flow.
+fn tool_storage_state(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let out = state.collect_session_state();
+    if let Some(path) = args.get("path").and_then(Value::as_str) {
+        let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| format!("cannot write {path}: {e}"))?;
+        let n_cookies = out["cookies"].as_array().map_or(0, |a| a.len());
+        let n_origins = out["origins"].as_array().map_or(0, |a| a.len());
+        return Ok(format!("Saved {n_cookies} cookies and storage for {n_origins} origins to {path}."));
+    }
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
 fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<String, String> {
-    let s = args.get("state").ok_or("Missing state object")?;
-    let mut applied = 0u32;
-    // Cookies
-    if let Some(cookies) = s.get("cookies").and_then(Value::as_array) {
-        let parsed: Vec<obscura_net::CookieInfo> = cookies.iter().filter_map(|c| {
-            Some(obscura_net::CookieInfo {
-                name: c.get("name")?.as_str()?.to_string(),
-                value: c.get("value")?.as_str()?.to_string(),
-                domain: c.get("domain")?.as_str()?.to_string(),
-                path: c.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
-                secure: c.get("secure").and_then(Value::as_bool).unwrap_or(false),
-                http_only: c.get("http_only").and_then(Value::as_bool).unwrap_or(false),
-                same_site: c.get("same_site").and_then(Value::as_str).unwrap_or("").to_string(),
-                expires: c.get("expires").and_then(Value::as_i64),
-            })
-        }).collect();
-        applied += parsed.len() as u32;
-        state.context.cookie_jar.set_cookies_from_cdp(parsed);
-    }
-    // Storage (per origin). Only applies if there's an active page; we
-    // restore on whatever origin is currently loaded, which usually
-    // matches because agents navigate before restoring state.
-    if state.active_tab.is_some() {
-        if let Some(origins) = s.get("origins").and_then(Value::as_array) {
-            for origin_entry in origins {
-                let mut snippets = Vec::new();
-                if let Some(arr) = origin_entry.get("localStorage").and_then(Value::as_array) {
-                    for pair in arr {
-                        if let (Some(k), Some(v)) = (
-                            pair.get(0).and_then(Value::as_str),
-                            pair.get(1).and_then(Value::as_str),
-                        ) {
-                            snippets.push(format!(
-                                "try {{ localStorage.setItem({k},{v}); }} catch(e) {{}};",
-                                k = serde_json::to_string(k).unwrap(),
-                                v = serde_json::to_string(v).unwrap(),
-                            ));
-                            applied += 1;
-                        }
-                    }
-                }
-                if let Some(arr) = origin_entry.get("sessionStorage").and_then(Value::as_array) {
-                    for pair in arr {
-                        if let (Some(k), Some(v)) = (
-                            pair.get(0).and_then(Value::as_str),
-                            pair.get(1).and_then(Value::as_str),
-                        ) {
-                            snippets.push(format!(
-                                "try {{ sessionStorage.setItem({k},{v}); }} catch(e) {{}};",
-                                k = serde_json::to_string(k).unwrap(),
-                                v = serde_json::to_string(v).unwrap(),
-                            ));
-                            applied += 1;
-                        }
-                    }
-                }
-                if !snippets.is_empty() {
-                    let _ = state.page_mut().evaluate(&snippets.join("\n"));
-                }
-            }
-        }
-    }
+    let from_file;
+    let s = if let Some(v) = args.get("state") {
+        v
+    } else if let Some(path) = args.get("path").and_then(Value::as_str) {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        from_file = serde_json::from_str::<Value>(&text).map_err(|e| format!("invalid state file {path}: {e}"))?;
+        &from_file
+    } else {
+        return Err("Missing state object or path".to_string());
+    };
+    let applied = state.apply_session_state(s);
     Ok(format!("Restored {applied} state entries."))
 }

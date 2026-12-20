@@ -267,15 +267,63 @@ impl Page {
 
     /// Save the current realm's localStorage and sessionStorage under its origin.
     fn save_web_storage(&mut self) {
-        let Some(js) = &mut self.js else { return };
+        if let Some((origin, v)) = self.snapshot_live_storage() {
+            self.web_storage.insert(origin, v);
+        }
+        self.realm_origin = None;
+    }
+
+    /// Read the live realm's storage as `(origin, {l, s})`, if the realm has
+    /// a tuple origin and JS is running.
+    fn snapshot_live_storage(&mut self) -> Option<(String, serde_json::Value)> {
+        let origin = self.realm_origin.clone()?;
+        let js = self.js.as_mut()?;
         let snap = js.evaluate(
             "(function(){try{var g=function(s){var r={};try{for(var i=0;i<s.length;i++){var k=s.key(i);r[k]=s.getItem(k);}}catch(e){}return r;};\
              return JSON.stringify({l:g(localStorage),s:g(sessionStorage)});}catch(e){return null;}})()",
         );
-        let Some(origin) = self.realm_origin.take() else { return };
-        let Ok(serde_json::Value::String(s)) = snap else { return };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return };
-        self.web_storage.insert(origin, v);
+        let Ok(serde_json::Value::String(s)) = snap else { return None };
+        let v = serde_json::from_str::<serde_json::Value>(&s).ok()?;
+        Some((origin, v))
+    }
+
+    /// Web storage of every origin this page has visited, as
+    /// `origin -> {l: {key: value}, s: {key: value}}`, the live realm included.
+    /// Used to persist a session across processes.
+    pub fn web_storage_snapshot(&mut self) -> std::collections::HashMap<String, serde_json::Value> {
+        let mut out = self.web_storage.clone();
+        if let Some((origin, v)) = self.snapshot_live_storage() {
+            out.insert(origin, v);
+        }
+        out
+    }
+
+    /// Merge saved web storage (same shape as `web_storage_snapshot`). Entries
+    /// for the live realm's origin are also written into its storage now;
+    /// other origins are restored when the page navigates there.
+    pub fn import_web_storage(&mut self, saved: &std::collections::HashMap<String, serde_json::Value>) {
+        for (origin, v) in saved {
+            if origin == "null" {
+                continue;
+            }
+            let entry = self.web_storage.entry(origin.clone()).or_insert_with(|| serde_json::json!({"l": {}, "s": {}}));
+            for area in ["l", "s"] {
+                if let (Some(dst), Some(src)) = (
+                    entry.get_mut(area).and_then(|x| x.as_object_mut()),
+                    v.get(area).and_then(|x| x.as_object()),
+                ) {
+                    for (k, val) in src {
+                        dst.insert(k.clone(), val.clone());
+                    }
+                }
+            }
+        }
+        let live = self.realm_origin.clone();
+        if let Some(origin) = live {
+            if saved.contains_key(&origin) {
+                self.restore_web_storage();
+            }
+        }
     }
 
     /// Restore saved storage for the current URL's origin into the new realm.
@@ -1647,6 +1695,8 @@ impl Page {
     }
 
     pub fn suspend_js(&mut self) {
+        // Keep this tab's storage; resume_js builds a fresh realm and restores it.
+        self.save_web_storage();
         if let Some(js) = &self.js {
             if let Some(dom) = js.take_dom() {
                 self.dom = Some(dom);
