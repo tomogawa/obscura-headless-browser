@@ -224,11 +224,9 @@ function _resolveResourceUrl(src) {
 // There is no layout engine to apply the CSS, but the load-event contract
 // matches Chrome. Issue #409.
 async function _loadLinkedStylesheet(c) {
-  // obscura does not yet reflect the `rel` IDL attribute back to the content
-  // attribute, so `link.rel = "stylesheet"` leaves getAttribute('rel') null.
-  // Read both so the property-assignment form (the common framework pattern)
-  // and the parsed-from-HTML form are both recognized.
-  const rel = (c.getAttribute('rel') || c.rel || '').toString().toLowerCase();
+  // `rel` is reflected, so the attribute covers both `link.rel = ...` and
+  // the parsed-from-HTML form.
+  const rel = (c.getAttribute('rel') || '').toString().toLowerCase();
   if (!rel.split(/\s+/).includes('stylesheet')) return;
   const href = c.getAttribute('href');
   if (!href) return;
@@ -441,11 +439,17 @@ class MessageChannel {
   constructor() {
     this.port1 = { onmessage: null, postMessage: () => {}, close() {}, addEventListener() {}, removeEventListener() {} };
     this.port2 = { onmessage: null, postMessage: () => {}, close() {}, addEventListener() {}, removeEventListener() {} };
+    // Report handler exceptions like timers do; otherwise they become a
+    // silently dropped promise rejection (React's scheduler runs on this).
+    const deliver = (port, data) => {
+      if (!port.onmessage) return;
+      try { port.onmessage({ data }); } catch (e) { console.error("MessageChannel error:", e); }
+    };
     this.port1.postMessage = (data) => {
-      Promise.resolve().then(() => { if (this.port2.onmessage) this.port2.onmessage({ data }); });
+      Promise.resolve().then(() => deliver(this.port2, data));
     };
     this.port2.postMessage = (data) => {
-      Promise.resolve().then(() => { if (this.port1.onmessage) this.port1.onmessage({ data }); });
+      Promise.resolve().then(() => deliver(this.port1, data));
     };
   }
 }
@@ -1318,10 +1322,15 @@ class Element extends Node {
   hasAttribute(n) { return this.getAttribute(n) !== null; }
   hasAttributes() { return true; } // Simplified
   getAttributeNames() { return _domParse("attribute_names", this._nid) || []; }
+  // Live NamedNodeMap: length and indices re-read the element's attributes on
+  // every access. A snapshot broke `for (a = el.attributes; a.length;)
+  // el.removeAttributeNode(a[0])` (React's singleton hydration), which spun
+  // forever because length never dropped.
   get attributes() {
+    if (this._attrMap) return this._attrMap;
     const el = this;
-    const names = _domParse("attribute_names", el._nid) || [];
-    const list = names.map((name) => {
+    const names = () => _domParse("attribute_names", el._nid) || [];
+    const mk = (name) => {
       const v = el.getAttribute(name) ?? "";
       return {
         name,
@@ -1335,16 +1344,47 @@ class Element extends Node {
         nodeValue: v,
         nodeType: 2,
       };
+    };
+    const isIndex = (p) => typeof p === "string" && /^(0|[1-9]\d*)$/.test(p);
+    const target = {
+      getNamedItem(n) { return names().includes(n) ? mk(n) : null; },
+      getNamedItemNS(ns, n) { return names().includes(n) ? mk(n) : null; },
+      setNamedItem(a) { if (a && a.name) el.setAttribute(a.name, a.value); return a; },
+      setNamedItemNS(a) { if (a && a.name) el.setAttribute(a.name, a.value); return a; },
+      removeNamedItem(n) { const a = this.getNamedItem(n); if (a) el.removeAttribute(n); return a; },
+      removeNamedItemNS(ns, n) { const a = this.getNamedItem(n); if (a) el.removeAttribute(n); return a; },
+      item(i) { const n = names()[i >>> 0]; return n === undefined ? null : mk(n); },
+      [Symbol.iterator]: function* () { for (const n of names()) yield mk(n); },
+      [Symbol.toStringTag]: "NamedNodeMap",
+    };
+    const map = new Proxy(target, {
+      get(t, p) {
+        if (p === "length") return names().length;
+        if (isIndex(p)) { const n = names()[+p]; return n === undefined ? undefined : mk(n); }
+        if (p in t) {
+          const v = t[p];
+          return typeof v === "function" && p !== Symbol.iterator ? v.bind(map) : v;
+        }
+        if (typeof p === "string" && names().includes(p)) return mk(p);
+        return undefined;
+      },
+      has(t, p) {
+        if (p === "length") return true;
+        if (isIndex(p)) return +p < names().length;
+        return p in t || (typeof p === "string" && names().includes(p));
+      },
+      ownKeys() { return names().map((_, i) => String(i)); },
+      getOwnPropertyDescriptor(t, p) {
+        if (isIndex(p)) {
+          const n = names()[+p];
+          if (n !== undefined) return { value: mk(n), enumerable: true, configurable: true, writable: false };
+        }
+        return undefined;
+      },
+      set() { return true; },
     });
-    list.length = names.length;
-    list.getNamedItem = (n) => names.includes(n) ? list[names.indexOf(n)] : null;
-    list.setNamedItem = (a) => { if (a && a.name) el.setAttribute(a.name, a.value); return a; };
-    list.removeNamedItem = (n) => { const a = list.getNamedItem(n); if (a) el.removeAttribute(n); return a; };
-    list.item = (i) => list[i] || null;
-    for (let i = 0; i < names.length; i++) {
-      Object.defineProperty(list, names[i], { value: list[i], configurable: true, enumerable: false });
-    }
-    return list;
+    Object.defineProperty(this, "_attrMap", { value: map, configurable: true, enumerable: false });
+    return map;
   }
   getAttributeNS(ns, n) { return _domParse("get_attribute", this._nid, String(n)); }
   querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
@@ -1832,6 +1872,10 @@ class Element extends Node {
   set type(v) { this.setAttribute("type", v); }
   get name() { return this.getAttribute("name") || ""; }
   set name(v) { this.setAttribute("name", v); }
+  // Reflected `rel` (<link>, <a>, <area>, <form>). React's hydration reads
+  // link.rel.toLowerCase(), which threw while this was undefined.
+  get rel() { return this.getAttribute("rel") || ""; }
+  set rel(v) { this.setAttribute("rel", v); }
   get placeholder() { return this.getAttribute("placeholder") || ""; }
   set placeholder(v) { this.setAttribute("placeholder", v); }
   // For <a>/<area>, href returns the resolved absolute URL (the spec behavior,
@@ -2153,6 +2197,10 @@ class Element extends Node {
   get ariaSelected() { return this.getAttribute('aria-selected'); }
   set ariaSelected(v) { if (v == null) this.removeAttribute('aria-selected'); else this.setAttribute('aria-selected', String(v)); }
   scrollIntoView() { globalThis.__obscura_click_target = this; }
+  // No layout, so scrolling an element is a no-op (chat UIs call these on
+  // message lists right after render and crash when they are missing).
+  scrollTo() {}
+  scrollBy() {}
   animate(keyframes, options) {
     const duration = typeof options === 'number' ? options : (options?.duration || 0);
     return {
@@ -3470,8 +3518,19 @@ globalThis.fetch = async (input, init = {}) => {
     } catch(e) { /* keep as-is if URL resolution fails */ }
   }
   const method = init.method || (input instanceof Request ? input.method : "GET");
-  let _h = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : (init.headers || {});
-  const body = _serializeBody(init.body, _h);
+  const _toHeaderObj = (h) => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return Object.assign({}, h);
+  };
+  // fetch(new Request(url, {headers})) must send the Request's headers and
+  // body (ky, openapi-fetch and friends put Authorization there); init wins.
+  let _h = input instanceof Request
+    ? Object.assign(_toHeaderObj(input.headers), _toHeaderObj(init.headers))
+    : _toHeaderObj(init.headers);
+  const _initBody = init.body !== undefined ? init.body : (input instanceof Request ? input.body : undefined);
+  const body = _serializeBody(_initBody, _h);
   const hdrs = JSON.stringify(_h);
   const fetchMode = init.mode || (input instanceof Request ? input.mode : "cors");
   const pageOrigin = (function() { try { const u = new URL(_domParse("document_url") || "about:blank"); return u.origin; } catch(e) { return ""; } })();
@@ -3914,7 +3973,26 @@ if (typeof Response === 'undefined') {
       this.ok = this.status >= 200 && this.status < 300;
       this.headers = new Headers(init.headers);
       this.type = init.type || 'basic'; this.url = init.url || ''; this.redirected = !!init.redirected;
+      this._hasBody = body != null;
+      this._stream = null;
     }
+    // body as a ReadableStream over the (already fully received) bytes. SSE
+    // clients (OpenAI SDK, fetch-event-source, Vercel AI) iterate response.body
+    // and throw when it is missing.
+    get body() {
+      if (!this._hasBody) return null;
+      if (!this._stream && typeof ReadableStream === 'function') {
+        const bytes = this._bodyBytes;
+        this._stream = new ReadableStream({
+          start(controller) {
+            if (bytes && bytes.length) controller.enqueue(new Uint8Array(bytes));
+            controller.close();
+          },
+        });
+      }
+      return this._stream;
+    }
+    get bodyUsed() { return !!(this._stream && this._stream.locked); }
     async text() { return _decodeBodyWithCharset(this._bodyBytes, this.headers); }
     async json() { return JSON.parse(await this.text()); }
     async arrayBuffer() { return _arrayBufferFromBytes(this._bodyBytes); }
@@ -4645,6 +4723,16 @@ function _emptyFileList() { return _makeFileList([]); }
 // Rust side. Real File objects (backed by the bytes) are created so page code can
 // read them via FileReader or upload them via fetch/FormData, then input+change
 // fire as a genuine selection would (issue #359).
+// Set an input/textarea value the way a user edit does: through the prototype
+// setter, bypassing an own `value` property. React installs such a property
+// (its value tracker) on controlled inputs; assigning el.value through it
+// updates the tracker too, so the following input event looks like "no change"
+// and React state stays empty. Automation tools (fill/type) must use this.
+globalThis.__obscura_setValue = function(el, v) {
+  let proto = Object.getPrototypeOf(el), d = null;
+  while (proto && !d) { d = Object.getOwnPropertyDescriptor(proto, 'value'); proto = Object.getPrototypeOf(proto); }
+  if (d && d.set) d.set.call(el, v); else el.value = v;
+};
 globalThis.__obscura_setInputFiles = function(el, specs) {
   const files = (specs || []).map((s) => {
     let bytes;
@@ -5346,6 +5434,23 @@ function _structuredClone(value, seen) {
 }
 globalThis.structuredClone = globalThis.structuredClone || ((v) => _structuredClone(v, new Map()));
 globalThis.reportError = globalThis.reportError || ((e) => console.error(e));
+// Secure context: a potentially trustworthy origin (https/wss/file, or a
+// loopback host). PWAs and WebCrypto-gated code check this before using
+// service workers, clipboard and similar APIs.
+if (!('isSecureContext' in globalThis)) {
+  Object.defineProperty(globalThis, 'isSecureContext', {
+    configurable: true, enumerable: true,
+    get() {
+      try {
+        const loc = globalThis.location;
+        const proto = loc.protocol, host = loc.hostname;
+        if (proto === 'https:' || proto === 'wss:' || proto === 'file:') return true;
+        return host === 'localhost' || host.endsWith('.localhost') ||
+          /^127\./.test(host) || host === '[::1]';
+      } catch (e) { return false; }
+    },
+  });
+}
 
 // WHATWG Storage as a legacy platform object: a Proxy routes property access
 // (localStorage.foo, localStorage["foo"], delete, `in`, Object.keys) through
@@ -5380,8 +5485,41 @@ const _mkStore = () => {
 globalThis.localStorage = _mkStore();
 globalThis.sessionStorage = _mkStore();
 
-globalThis.btoa = globalThis.btoa || ((s) => { const b = new TextEncoder().encode(s); const c="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let r=""; for(let i=0;i<b.length;i+=3){const a=b[i],bb=b[i+1]??0,cc=b[i+2]??0; r+=c[a>>2]+c[((a&3)<<4)|(bb>>4)]+(i+1<b.length?c[((bb&15)<<2)|(cc>>6)]:"=")+(i+2<b.length?c[cc&63]:"=");} return r; });
-globalThis.atob = globalThis.atob || ((s) => { const c="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let r=[]; for(let i=0;i<s.length;i+=4){const a=c.indexOf(s[i]),b=c.indexOf(s[i+1]),cc=c.indexOf(s[i+2]),d=c.indexOf(s[i+3]); r.push((a<<2)|(b>>4)); if(cc>=0)r.push(((b&15)<<4)|(cc>>2)); if(d>=0)r.push(((cc&3)<<6)|d);} return String.fromCharCode(...r); });
+// btoa/atob operate on "binary strings" (one char per byte, Latin-1), per
+// the HTML spec. Encoding through UTF-8 corrupted any byte >= 0x80 (e.g. the
+// PKCE code_challenge built from a SHA-256 digest).
+const _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+globalThis.btoa = globalThis.btoa || function btoa(s) {
+  s = String(s);
+  let r = "";
+  for (let i = 0; i < s.length; i += 3) {
+    const a = s.charCodeAt(i), b = i + 1 < s.length ? s.charCodeAt(i + 1) : 0, c = i + 2 < s.length ? s.charCodeAt(i + 2) : 0;
+    if (a > 255 || b > 255 || c > 255) {
+      throw new DOMException("Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.", "InvalidCharacterError");
+    }
+    r += _B64[a >> 2] + _B64[((a & 3) << 4) | (b >> 4)] +
+      (i + 1 < s.length ? _B64[((b & 15) << 2) | (c >> 6)] : "=") +
+      (i + 2 < s.length ? _B64[c & 63] : "=");
+  }
+  return r;
+};
+globalThis.atob = globalThis.atob || function atob(s) {
+  s = String(s).replace(/[\t\n\f\r ]+/g, "");
+  if (s.length % 4 === 0) s = s.replace(/==?$/, "");
+  if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) {
+    throw new DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", "InvalidCharacterError");
+  }
+  let r = "", chunk = [];
+  for (let i = 0; i < s.length; i += 4) {
+    const a = _B64.indexOf(s[i]), b = _B64.indexOf(s[i + 1]);
+    const c = i + 2 < s.length ? _B64.indexOf(s[i + 2]) : -1, d = i + 3 < s.length ? _B64.indexOf(s[i + 3]) : -1;
+    chunk.push((a << 2) | (b >> 4));
+    if (c >= 0) chunk.push(((b & 15) << 4) | (c >> 2));
+    if (d >= 0) chunk.push(((c & 3) << 6) | d);
+    if (chunk.length >= 8190) { r += String.fromCharCode.apply(null, chunk); chunk = []; }
+  }
+  return r + String.fromCharCode.apply(null, chunk);
+};
 
 // Functional History API. The earlier stub returned constant state and was a
 // no-op on push/replace, so any SPA that tried to update its URL (Next.js
@@ -7010,6 +7148,9 @@ globalThis.__blobStore = globalThis.__blobStore || {};
 URL.createObjectURL = function(blob) {
   if (blob) {
     const id = 'blob:obscura/' + Math.random().toString(36).substring(2);
+    // Keep the Blob itself so binary content (images) can be read back
+    // byte-exact; __blobStore only holds a UTF-8 text decoding.
+    (globalThis.__blobObjects = globalThis.__blobObjects || {})[id] = blob;
     // Store synchronously so a Worker built from the blob URL in the same
     // tick sees its source. Blob-URL Worker construction is synchronous in
     // real browsers; the previous async blob.text().then() store raced the
@@ -7032,6 +7173,7 @@ URL.createObjectURL = function(blob) {
 };
 URL.revokeObjectURL = function(url) {
   delete globalThis.__blobStore[url];
+  if (globalThis.__blobObjects) delete globalThis.__blobObjects[url];
 };
 
 globalThis.scrollTo = function(x, y) {};
@@ -7049,62 +7191,401 @@ globalThis.stop = function() {}; _markNative(globalThis.stop);
 globalThis.postMessage = function() {}; _markNative(globalThis.postMessage);
 globalThis.requestIdleCallback = globalThis.requestIdleCallback || function(cb) { return setTimeout(cb, 0); };
 globalThis.cancelIdleCallback = globalThis.cancelIdleCallback || function(id) { clearTimeout(id); };
+// Minimal WHATWG Streams: ReadableStream / WritableStream / TransformStream
+// with real queueing, pending reads, pull, pipes and tee, plus
+// TextEncoderStream / TextDecoderStream. Enough for framework code that
+// streams data through them (React Router's turbo-stream hydration pipes a
+// controller-fed ReadableStream through TextEncoderStream). No BYOB readers.
 if (typeof ReadableStream === 'undefined') {
+  const _hwm = (strategy, dflt) => {
+    const h = strategy && strategy.highWaterMark;
+    return typeof h === 'number' && h >= 0 ? h : dflt;
+  };
+  const _defer = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    promise.catch(() => {});
+    return { promise, resolve, reject };
+  };
+
   globalThis.ReadableStream = class ReadableStream {
     constructor(source = {}, strategy = {}) {
-      this._source = source; this._queue = []; this._closed = false;
-      this.locked = false;
-      if (source.start) source.start({ enqueue: (chunk) => this._queue.push(chunk), close: () => { this._closed = true; }, error: () => {} });
-    }
-    getReader() {
-      this.locked = true;
+      source = source || {};
+      const s = this._s = {
+        state: 'readable', queue: [], reads: [], error: undefined,
+        closeRequested: false, started: false, pulling: false, pullAgain: false,
+        hwm: _hwm(strategy, source.type === 'bytes' ? 0 : 1),
+        closed: _defer(), source, reader: null,
+      };
       const stream = this;
-      return {
-        read() {
-          if (stream._queue.length > 0) return Promise.resolve({ value: stream._queue.shift(), done: false });
-          if (stream._closed) return Promise.resolve({ value: undefined, done: true });
-          return Promise.resolve({ value: undefined, done: true });
+      this._c = {
+        get desiredSize() {
+          if (s.state === 'errored') return null;
+          if (s.state === 'closed') return 0;
+          return s.hwm - s.queue.length;
         },
-        releaseLock() { stream.locked = false; },
-        cancel() { stream._closed = true; return Promise.resolve(); },
-        get closed() { return stream._closed ? Promise.resolve() : new Promise(() => {}); },
+        get byobRequest() { return null; },
+        enqueue(chunk) {
+          if (s.closeRequested || s.state !== 'readable') {
+            throw new TypeError('Cannot enqueue a chunk into a closed ReadableStream');
+          }
+          if (s.reads.length) s.reads.shift().resolve({ value: chunk, done: false });
+          else s.queue.push(chunk);
+          stream._pull();
+        },
+        close() {
+          if (s.closeRequested || s.state !== 'readable') {
+            throw new TypeError('Cannot close a closed ReadableStream');
+          }
+          s.closeRequested = true;
+          if (!s.queue.length) stream._finishClose();
+        },
+        error(e) { stream._error(e); },
       };
+      let started;
+      try { started = source.start ? source.start(this._c) : undefined; }
+      catch (e) { this._error(e); return; }
+      Promise.resolve(started).then(
+        () => { s.started = true; this._pull(); },
+        (e) => this._error(e));
     }
-    cancel() { this._closed = true; return Promise.resolve(); }
-    pipeTo(dest) { return Promise.resolve(); }
-    pipeThrough(transform) { return transform.readable || new ReadableStream(); }
-    tee() { return [new ReadableStream(), new ReadableStream()]; }
-    [Symbol.asyncIterator]() {
+    _finishClose() {
+      const s = this._s;
+      if (s.state !== 'readable') return;
+      s.state = 'closed';
+      for (const r of s.reads.splice(0)) r.resolve({ value: undefined, done: true });
+      s.closed.resolve();
+    }
+    _error(e) {
+      const s = this._s;
+      if (s.state !== 'readable') return;
+      s.state = 'errored'; s.error = e; s.queue = [];
+      for (const r of s.reads.splice(0)) r.reject(e);
+      s.closed.reject(e);
+    }
+    _pull() {
+      const s = this._s;
+      if (!s.started || s.state !== 'readable' || s.closeRequested || !s.source.pull) return;
+      if (!s.reads.length && this._c.desiredSize <= 0) return;
+      if (s.pulling) { s.pullAgain = true; return; }
+      s.pulling = true;
+      let p;
+      try { p = s.source.pull(this._c); } catch (e) { this._error(e); return; }
+      Promise.resolve(p).then(() => {
+        s.pulling = false;
+        if (s.pullAgain) { s.pullAgain = false; this._pull(); }
+      }, (e) => this._error(e));
+    }
+    _read() {
+      const s = this._s;
+      if (s.queue.length) {
+        const value = s.queue.shift();
+        if (s.closeRequested && !s.queue.length) this._finishClose();
+        else this._pull();
+        return Promise.resolve({ value, done: false });
+      }
+      if (s.state === 'closed') return Promise.resolve({ value: undefined, done: true });
+      if (s.state === 'errored') return Promise.reject(s.error);
+      const d = _defer();
+      s.reads.push(d);
+      this._pull();
+      return d.promise;
+    }
+    _cancel(reason) {
+      const s = this._s;
+      if (s.state === 'closed') return Promise.resolve();
+      if (s.state === 'errored') return Promise.reject(s.error);
+      s.queue = [];
+      this._finishClose();
+      try { return Promise.resolve(s.source.cancel ? s.source.cancel(reason) : undefined).then(() => {}); }
+      catch (e) { return Promise.reject(e); }
+    }
+    get locked() { return !!this._s.reader; }
+    getReader(options) {
+      if (options && options.mode === 'byob') throw new TypeError('BYOB readers are not supported');
+      if (this._s.reader) throw new TypeError('ReadableStream is locked');
+      const stream = this, s = this._s;
+      let released = false;
+      const reader = {
+        read() {
+          if (released) return Promise.reject(new TypeError('Reader has been released'));
+          return stream._read();
+        },
+        releaseLock() {
+          if (released) return;
+          released = true;
+          s.reader = null;
+          for (const r of s.reads.splice(0)) r.reject(new TypeError('Reader was released'));
+        },
+        cancel(reason) { return released ? Promise.reject(new TypeError('Reader has been released')) : stream._cancel(reason); },
+        get closed() { return s.closed.promise; },
+      };
+      s.reader = reader;
+      return reader;
+    }
+    cancel(reason) {
+      if (this._s.reader) return Promise.reject(new TypeError('ReadableStream is locked'));
+      return this._cancel(reason);
+    }
+    pipeTo(dest, options = {}) {
+      if (this.locked) return Promise.reject(new TypeError('ReadableStream is locked'));
+      if (dest.locked) return Promise.reject(new TypeError('WritableStream is locked'));
       const reader = this.getReader();
-      return { next: () => reader.read(), return: () => { reader.releaseLock(); return Promise.resolve({done:true}); } };
+      const writer = dest.getWriter();
+      const o = options || {};
+      return (async () => {
+        try {
+          for (;;) {
+            if (o.signal && o.signal.aborted) throw o.signal.reason;
+            const { value, done } = await reader.read();
+            if (done) break;
+            await writer.write(value);
+          }
+          if (!o.preventClose) await writer.close();
+        } catch (e) {
+          if (!o.preventAbort) { try { await writer.abort(e); } catch (_) {} }
+          if (!o.preventCancel) { try { await reader.cancel(e); } catch (_) {} }
+          throw e;
+        } finally {
+          reader.releaseLock();
+          writer.releaseLock();
+        }
+      })();
     }
-  };
-}
-if (typeof WritableStream === 'undefined') {
-  globalThis.WritableStream = class WritableStream {
-    constructor(sink = {}) { this._sink = sink; this.locked = false; }
-    getWriter() {
-      this.locked = true;
-      const stream = this;
+    pipeThrough(transform, options) {
+      this.pipeTo(transform.writable, options).catch(() => {});
+      return transform.readable;
+    }
+    tee() {
+      const reader = this.getReader();
+      let c1, c2, pulling = false, canceled = 0;
+      const pull = () => {
+        if (pulling) return Promise.resolve();
+        pulling = true;
+        return reader.read().then(({ value, done }) => {
+          pulling = false;
+          if (done) {
+            try { c1.close(); } catch (_) {}
+            try { c2.close(); } catch (_) {}
+            return;
+          }
+          try { c1.enqueue(value); } catch (_) {}
+          try { c2.enqueue(value); } catch (_) {}
+        }, (e) => { c1.error(e); c2.error(e); });
+      };
+      const cancel = (reason) => { if (++canceled === 2) return reader.cancel(reason); };
+      return [
+        new ReadableStream({ start(c) { c1 = c; }, pull, cancel }),
+        new ReadableStream({ start(c) { c2 = c; }, pull, cancel }),
+      ];
+    }
+    values(options) {
+      const reader = this.getReader();
+      const preventCancel = !!(options && options.preventCancel);
       return {
-        write(chunk) { if (stream._sink.write) stream._sink.write(chunk); return Promise.resolve(); },
-        close() { if (stream._sink.close) stream._sink.close(); return Promise.resolve(); },
-        abort() { return Promise.resolve(); },
-        releaseLock() { stream.locked = false; },
-        get ready() { return Promise.resolve(); },
-        get closed() { return Promise.resolve(); },
-        get desiredSize() { return 1; },
+        next: () => reader.read().then((r) => { if (r.done) reader.releaseLock(); return r; }),
+        return: async (value) => {
+          if (!preventCancel) await reader.cancel(value);
+          reader.releaseLock();
+          return { value, done: true };
+        },
+        [Symbol.asyncIterator]() { return this; },
       };
     }
-    close() { return Promise.resolve(); }
-    abort() { return Promise.resolve(); }
+    [Symbol.asyncIterator](options) { return this.values(options); }
+    static from(iterable) {
+      const it = iterable[Symbol.asyncIterator] ? iterable[Symbol.asyncIterator]() : iterable[Symbol.iterator]();
+      return new ReadableStream({
+        async pull(c) {
+          const { value, done } = await it.next();
+          if (done) c.close(); else c.enqueue(value);
+        },
+        cancel(reason) { if (it.return) return it.return(reason); },
+      }, { highWaterMark: 0 });
+    }
+  };
+
+  globalThis.WritableStream = class WritableStream {
+    constructor(sink = {}, strategy = {}) {
+      sink = sink || {};
+      const s = this._s = {
+        state: 'writable', error: undefined, sink, writer: null,
+        closed: _defer(), chain: null, pending: 0, hwm: _hwm(strategy, 1),
+      };
+      const stream = this;
+      this._c = {
+        error(e) { stream._error(e); },
+        signal: typeof AbortController !== 'undefined' ? new AbortController().signal : undefined,
+      };
+      s.chain = new Promise((res) => res(sink.start ? sink.start(this._c) : undefined))
+        .then(() => {}, (e) => { this._error(e); });
+    }
+    _error(e) {
+      const s = this._s;
+      if (s.state === 'errored' || s.state === 'closed') return;
+      s.state = 'errored'; s.error = e;
+      s.closed.reject(e);
+    }
+    _enqueue(fn) {
+      const s = this._s;
+      s.pending++;
+      const p = s.chain.then(() => {
+        if (s.state === 'errored') throw s.error;
+        return fn();
+      });
+      s.chain = p.then(() => { s.pending--; }, (e) => { s.pending--; this._error(e); });
+      return p;
+    }
+    _write(chunk) {
+      const s = this._s;
+      if (s.state !== 'writable') return Promise.reject(s.state === 'errored' ? s.error : new TypeError('WritableStream is closed'));
+      return this._enqueue(() => s.sink.write ? s.sink.write(chunk, this._c) : undefined).then(() => {});
+    }
+    _close() {
+      const s = this._s;
+      if (s.state !== 'writable') return Promise.reject(s.state === 'errored' ? s.error : new TypeError('WritableStream is closed'));
+      s.state = 'closing';
+      return this._enqueue(() => s.sink.close ? s.sink.close() : undefined).then(() => {
+        s.state = 'closed';
+        s.closed.resolve();
+      });
+    }
+    _abort(reason) {
+      const s = this._s;
+      if (s.state === 'closed' || s.state === 'errored') return Promise.resolve();
+      this._error(reason);
+      try { return Promise.resolve(s.sink.abort ? s.sink.abort(reason) : undefined).then(() => {}); }
+      catch (e) { return Promise.reject(e); }
+    }
+    get locked() { return !!this._s.writer; }
+    getWriter() {
+      if (this._s.writer) throw new TypeError('WritableStream is locked');
+      const stream = this, s = this._s;
+      const writer = {
+        write(chunk) { return stream._write(chunk); },
+        close() { return stream._close(); },
+        abort(reason) { return stream._abort(reason); },
+        releaseLock() { if (s.writer === writer) s.writer = null; },
+        get ready() { return s.state === 'errored' ? Promise.reject(s.error) : s.chain.then(() => {}); },
+        get closed() { return s.closed.promise; },
+        get desiredSize() {
+          if (s.state === 'errored') return null;
+          if (s.state === 'closed') return 0;
+          return s.hwm - s.pending;
+        },
+      };
+      s.writer = writer;
+      return writer;
+    }
+    close() {
+      if (this._s.writer) return Promise.reject(new TypeError('WritableStream is locked'));
+      return this._close();
+    }
+    abort(reason) {
+      if (this._s.writer) return Promise.reject(new TypeError('WritableStream is locked'));
+      return this._abort(reason);
+    }
+  };
+
+  globalThis.TransformStream = class TransformStream {
+    constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
+      transformer = transformer || {};
+      let rc;
+      const readable = new ReadableStream({
+        start(c) { rc = c; },
+        cancel(reason) { if (transformer.cancel) return transformer.cancel(reason); },
+      }, readableStrategy);
+      const tc = {
+        enqueue(chunk) { rc.enqueue(chunk); },
+        error(e) { rc.error(e); writable._error(e); },
+        terminate() { try { rc.close(); } catch (_) {} },
+        get desiredSize() { return rc.desiredSize; },
+      };
+      const writable = new WritableStream({
+        start() { if (transformer.start) return transformer.start(tc); },
+        write(chunk) { return transformer.transform ? transformer.transform(chunk, tc) : tc.enqueue(chunk); },
+        close() {
+          return Promise.resolve(transformer.flush ? transformer.flush(tc) : undefined)
+            .then(() => { try { rc.close(); } catch (_) {} });
+        },
+        abort(reason) { rc.error(reason); },
+      }, writableStrategy);
+      this.readable = readable;
+      this.writable = writable;
+    }
   };
 }
-if (typeof TransformStream === 'undefined') {
-  globalThis.TransformStream = class TransformStream {
-    constructor(transformer = {}) {
-      this.readable = new ReadableStream();
-      this.writable = new WritableStream();
+
+if (typeof TextEncoderStream === 'undefined') {
+  globalThis.TextEncoderStream = class TextEncoderStream {
+    constructor() {
+      const enc = new TextEncoder();
+      const ts = new TransformStream({
+        transform(chunk, c) {
+          const s = String(chunk);
+          if (s) c.enqueue(enc.encode(s));
+        },
+      });
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+    }
+    get encoding() { return 'utf-8'; }
+  };
+}
+
+if (typeof TextDecoderStream === 'undefined') {
+  globalThis.TextDecoderStream = class TextDecoderStream {
+    constructor(label, options) {
+      const dec = new TextDecoder(label, options);
+      const utf8 = dec.encoding === 'utf-8';
+      let pending = null, bomChecked = !!dec.ignoreBOM;
+      const toBytes = (d) => ArrayBuffer.isView(d)
+        ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength)
+        : new Uint8Array(d);
+      const ts = new TransformStream({
+        transform(chunk, c) {
+          let bytes = toBytes(chunk);
+          if (!utf8) { const s = dec.decode(bytes); if (s) c.enqueue(s); return; }
+          if (pending) {
+            const m = new Uint8Array(pending.length + bytes.length);
+            m.set(pending); m.set(bytes, pending.length);
+            bytes = m; pending = null;
+          }
+          // Hold back a trailing incomplete UTF-8 sequence for the next chunk.
+          let cut = bytes.length;
+          for (let i = bytes.length - 1, k = 0; i >= 0 && k < 4; i--, k++) {
+            const b = bytes[i];
+            if ((b & 0xC0) !== 0x80) {
+              const need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+              if (bytes.length - i < need) cut = i;
+              break;
+            }
+          }
+          if (cut < bytes.length) { pending = bytes.slice(cut); bytes = bytes.subarray(0, cut); }
+          if (!bomChecked && bytes.length) {
+            bomChecked = true;
+          } else if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF && !dec.ignoreBOM) {
+            // A BOM is only stripped at the start of the stream.
+            const s = _utf8DecodeBytes(bytes, 0);
+            if (s) c.enqueue(s);
+            return;
+          }
+          const s = dec.decode(bytes);
+          if (s) c.enqueue(s);
+        },
+        flush(c) {
+          if (pending && pending.length) {
+            const s = dec.decode(pending);
+            pending = null;
+            if (s) c.enqueue(s);
+          }
+        },
+      });
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+      this.encoding = dec.encoding;
+      this.fatal = dec.fatal;
+      this.ignoreBOM = dec.ignoreBOM;
     }
   };
 }
@@ -7223,6 +7704,70 @@ if (!globalThis.crypto.subtle) {
     }
   }
 
+  // RSA public keys (JWK import + RSASSA-PKCS1-v1_5 verify), done with BigInt.
+  // Enough for OIDC clients that check RS256 id_token signatures (Okta,
+  // Auth0, MSAL). Private-key operations stay unsupported.
+  const bytesToBig = (u8) => {
+    let hex = "";
+    for (let i = 0; i < u8.length; i++) hex += (u8[i] < 16 ? "0" : "") + u8[i].toString(16);
+    return hex ? BigInt("0x" + hex) : 0n;
+  };
+  const bigToBytes = (n, len) => {
+    const out = new Uint8Array(len);
+    for (let i = len - 1; i >= 0; i--) { out[i] = Number(n & 0xffn); n >>= 8n; }
+    return out;
+  };
+  const modPow = (b, e, m) => {
+    let r = 1n; b %= m;
+    while (e > 0n) { if (e & 1n) r = (r * b) % m; e >>= 1n; b = (b * b) % m; }
+    return r;
+  };
+  const hexBytes = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
+  const PKCS1_DIGEST_INFO = {
+    "SHA-1": "3021300906052b0e03021a05000414",
+    "SHA-256": "3031300d060960864801650304020105000420",
+    "SHA-384": "3041300d060960864801650304020205000430",
+    "SHA-512": "3051300d060960864801650304020305000440",
+  };
+  function importRsaJwk(jwk, alg, extractable, keyUsages) {
+    if (alg.name !== "RSASSA-PKCS1-v1_5") {
+      throw new DOMException("RSA JWK import supports RSASSA-PKCS1-v1_5 only", "NotSupportedError");
+    }
+    if (jwk.d !== undefined) {
+      throw new DOMException("RSA private keys are not supported", "NotSupportedError");
+    }
+    if (typeof jwk.n !== "string" || typeof jwk.e !== "string") {
+      throw new DOMException("RSA JWK needs 'n' and 'e'", "DataError");
+    }
+    const hash = normalizeHash(alg.hash);
+    let nb = b64urlToBytes(jwk.n);
+    let i = 0; while (i < nb.length - 1 && nb[i] === 0) i++;
+    nb = nb.slice(i);
+    const eb = b64urlToBytes(jwk.e);
+    const material = { rsa: true, n: bytesToBig(nb), e: bytesToBig(eb), k: nb.length, nB64: jwk.n, eB64: jwk.e };
+    const algorithm = { name: alg.name, modulusLength: nb.length * 8, publicExponent: eb, hash: { name: hash } };
+    return makeKey("public", extractable, algorithm, keyUsages, material);
+  }
+  function rsaPkcs1Verify(key, signature, data) {
+    const m = keyBytes(key);
+    if (!m || !m.rsa) throw new DOMException("Key is not an RSA public key", "InvalidAccessError");
+    const sig = toBytes(signature);
+    if (sig.length !== m.k) return false;
+    const s = bytesToBig(sig);
+    if (s >= m.n) return false;
+    const em = bigToBytes(modPow(s, m.e, m.n), m.k);
+    const hash = key.algorithm.hash.name;
+    const t = new Uint8Array([...hexBytes(PKCS1_DIGEST_INFO[hash]), ...Deno.core.ops.op_subtle_digest(hash, toBytes(data))]);
+    if (m.k < t.length + 11) return false;
+    const expected = new Uint8Array(m.k);
+    expected[1] = 1;
+    expected.fill(0xff, 2, m.k - t.length - 1);
+    expected.set(t, m.k - t.length);
+    let diff = 0;
+    for (let j = 0; j < m.k; j++) diff |= em[j] ^ expected[j];
+    return diff === 0;
+  }
+
   const subtle = {
     async digest(algorithm, data) {
       const name = (typeof algorithm === "string" ? algorithm : algorithm && algorithm.name || "").toUpperCase().replace("_", "-");
@@ -7239,6 +7784,7 @@ if (!globalThis.crypto.subtle) {
       if (format === "raw") {
         bytes = toBytes(keyData);
       } else if (format === "jwk") {
+        if (keyData && keyData.kty === "RSA") return importRsaJwk(keyData, alg, extractable, keyUsages);
         if (!keyData || keyData.kty !== "oct" || typeof keyData.k !== "string") {
           throw new DOMException("Only symmetric 'oct' JWK keys are supported", "NotSupportedError");
         }
@@ -7252,6 +7798,10 @@ if (!globalThis.crypto.subtle) {
     async exportKey(format, key) {
       const bytes = keyBytes(key);
       if (!key.extractable) throw new DOMException("Key is not extractable", "InvalidAccessError");
+      if (bytes && bytes.rsa) {
+        if (format !== "jwk") throw new DOMException("RSA keys export as 'jwk' only", "NotSupportedError");
+        return { kty: "RSA", n: bytes.nB64, e: bytes.eB64, alg: "RS" + key.algorithm.hash.name.slice(4), ext: true, key_ops: key.usages.slice() };
+      }
       if (format === "raw") return bufferOf(bytes);
       if (format === "jwk") {
         const jwk = { kty: "oct", k: bytesToB64url(bytes), ext: key.extractable, key_ops: key.usages.slice() };
@@ -7295,6 +7845,7 @@ if (!globalThis.crypto.subtle) {
 
     async verify(algorithm, key, signature, data) {
       const alg = normalizeAlgo(algorithm);
+      if (alg.name === "RSASSA-PKCS1-v1_5") return rsaPkcs1Verify(key, signature, data);
       const bytes = keyBytes(key);
       if (alg.name === "HMAC") {
         const hash = key.algorithm && key.algorithm.hash ? key.algorithm.hash.name : normalizeHash(alg.hash);
@@ -7854,7 +8405,13 @@ globalThis.__obscura_init = function() {
   globalThis.__virtualUrl = null;
   _installWasmStreamingFallback();
 
-  globalThis.document = new Document(+_dom("document_node_id"));
+  const _docNid = +_dom("document_node_id");
+  globalThis.document = new Document(_docNid);
+  // Make _wrap(docNid) (documentElement.parentNode, event bubbling, ownerDocument)
+  // return this same object. Otherwise events bubble to a second Document
+  // wrapper and never reach listeners on the global document, which is where
+  // React (createRoot/hydrateRoot on document) listens for every event.
+  _cache.set(_docNid, globalThis.document);
 
   const scr = _fp('screen');
   const sw = scr[0], sh = scr[1];

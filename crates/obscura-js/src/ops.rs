@@ -103,6 +103,10 @@ pub struct ObscuraState {
     // drained by the Page into its network_events so the CDP layer emits
     // Network.requestWillBeSent / responseReceived for them (issue #406).
     pub js_network_events: Vec<JsNetworkEvent>,
+    // The page's User-Agent (set_user_agent). fetch()/XHR must send the same
+    // UA as the navigation: some servers bind state to it (Okta's IDX
+    // stateToken answers "Bad request" to a request with a different UA).
+    pub user_agent: Option<String>,
 }
 
 impl ObscuraState {
@@ -128,6 +132,7 @@ impl ObscuraState {
             network_response_body_counter: 0,
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
+            user_agent: None,
         }
     }
 }
@@ -647,7 +652,7 @@ async fn op_fetch_url(
         }
     }
 
-    let (cookie_jar, in_flight, intercept_tx, proxy_url, callbacks) = {
+    let (cookie_jar, in_flight, intercept_tx, proxy_url, callbacks, page_user_agent) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -679,7 +684,10 @@ async fn op_fetch_url(
         } else {
             None
         };
-        (jar, in_flight, itx, proxy_url, gs.callbacks.clone())
+        let page_user_agent = gs.user_agent.clone().or_else(|| {
+            gs.http_client.as_ref().and_then(|c| c.user_agent.try_read().ok().map(|u| u.clone()))
+        });
+        (jar, in_flight, itx, proxy_url, gs.callbacks.clone(), page_user_agent)
     };
 
     // Slots the interception channel can override via Continue so a consumer
@@ -894,13 +902,15 @@ async fn op_fetch_url(
             }
         }
 
-        // Send a default User-Agent on fetch()/XHR requests (the navigation path
-        // sets one, but this op did not, so scripted requests went out with no UA
-        // and UA-gated servers rejected them). Honor an explicit override.
+        // Send the page's User-Agent on fetch()/XHR requests, matching the
+        // navigation (UA-gated servers reject a UA-less or mismatched request).
+        // Honor an explicit override.
         if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(
                 "User-Agent",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+                page_user_agent.as_deref().unwrap_or(
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+                ),
             );
         }
 
