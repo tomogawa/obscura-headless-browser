@@ -67,6 +67,7 @@ pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Opt
     tracing::info!("MCP HTTP server on http://{}:{}/mcp", host, port);
 
     let mut state = BrowserState::new(proxy, user_agent, stealth);
+    state.enable_session_file_from_env();
     let allowed_origins = allowed_origins_env();
 
     loop {
