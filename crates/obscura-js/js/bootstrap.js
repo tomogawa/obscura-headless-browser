@@ -7056,12 +7056,23 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
 globalThis.opener = null;
 
 globalThis.Worker = class Worker {
-  constructor(url) {
+  constructor(url, options) {
     this.onmessage = null;
     this.onerror = null;
     this._terminated = false;
     this._listeners = {};
     const worker = this;
+
+    // Module workers (`{type: 'module'}`) cannot run in this classic-script
+    // emulation (`import`/`import.meta` are syntax errors in new Function).
+    // Fail them asynchronously with an error event, as a browser without
+    // module-worker support would: libraries such as pdf.js listen for it and
+    // fall back to running the worker code on the main thread.
+    if (options && options.type === 'module') {
+      worker._terminated = true;
+      setTimeout(() => worker._fireError(new Error('Module workers are not supported')), 0);
+      return;
+    }
 
     let resolvedUrl = url;
     if (typeof url === 'string') {
@@ -7081,7 +7092,7 @@ globalThis.Worker = class Worker {
           const resp = await fetch(resolvedUrl);
           worker._code = await resp.text();
           if (!worker._terminated) worker._autoRun();
-        } catch(e) { if (worker.onerror) worker.onerror(e); }
+        } catch(e) { worker._fireError(e); }
       })();
     }
   }
@@ -7131,7 +7142,22 @@ globalThis.Worker = class Worker {
       fn(scope, scope.postMessage, scope.addEventListener, scope.close);
     } catch(e) {
       console.error('Worker error:', e.message);
-      if (worker.onerror) worker.onerror(e);
+      worker._fireError(e);
+    }
+  }
+  // Deliver an ErrorEvent-like object to onerror and to 'error' listeners
+  // (previously only onerror was called, so addEventListener('error') users
+  // never learned that the worker failed).
+  _fireError(e) {
+    const evt = {
+      type: 'error', target: this, currentTarget: this, error: e,
+      message: (e && e.message) || String(e), filename: '', lineno: 0, colno: 0,
+      defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {}, stopImmediatePropagation() {},
+    };
+    if (typeof this.onerror === 'function') { try { this.onerror(evt); } catch (_) {} }
+    for (const h of (this._listeners['error'] || []).slice()) {
+      try { typeof h === 'function' ? h(evt) : h.handleEvent(evt); } catch (_) {}
     }
   }
   postMessage(data) {
@@ -7148,7 +7174,7 @@ globalThis.Worker = class Worker {
         else if (scope.onmessage) scope.onmessage({ data });
       } catch(e) {
         console.error('Worker error:', e.message);
-        if (worker.onerror) worker.onerror(e);
+        worker._fireError(e);
       }
     }, 0);
   }
