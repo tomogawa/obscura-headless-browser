@@ -3142,12 +3142,56 @@ class NetworkInformation {
   get rtt() { return 50; }
   get saveData() { return false; }
   get type() { return 'wifi'; }
-  get onchange() { return null; }
-  set onchange(v) {}
-  get ontypechange() { return null; }
-  set ontypechange(v) {}
+  get onchange() { return _netInfoState(this).handlers.change || null; }
+  set onchange(v) { _netInfoState(this).handlers.change = typeof v === 'function' ? v : null; }
+  get ontypechange() { return _netInfoState(this).handlers.typechange || null; }
+  set ontypechange(v) { _netInfoState(this).handlers.typechange = typeof v === 'function' ? v : null; }
+  addEventListener(type, listener, options) {
+    if (typeof listener !== 'function' && (typeof listener !== 'object' || listener === null)) return;
+    const list = _netInfoState(this).listeners;
+    type = String(type);
+    const capture = typeof options === 'object' && options ? !!options.capture : !!options;
+    if (list.some(l => l.type === type && l.listener === listener && l.capture === capture)) return;
+    list.push({ type, listener, capture, once: !!(options && options.once) });
+  }
+  removeEventListener(type, listener, options) {
+    const list = _netInfoState(this).listeners;
+    type = String(type);
+    const capture = typeof options === 'object' && options ? !!options.capture : !!options;
+    const i = list.findIndex(l => l.type === type && l.listener === listener && l.capture === capture);
+    if (i >= 0) list.splice(i, 1);
+  }
+  dispatchEvent(event) {
+    const { listeners, handlers } = _netInfoState(this);
+    try { event.target = this; event.currentTarget = this; } catch (e) {}
+    for (const l of listeners.filter(l => l.type === event.type)) {
+      if (!listeners.includes(l)) continue; // removed by an earlier listener
+      if (l.once) listeners.splice(listeners.indexOf(l), 1);
+      try {
+        if (typeof l.listener === 'function') l.listener.call(this, event);
+        else l.listener.handleEvent(event);
+      } catch (e) { console.error('connection event error:', e); }
+      if (event._immediatePropagationStopped) return !event.defaultPrevented;
+    }
+    const handler = handlers[event.type];
+    if (handler) {
+      try { handler.call(this, event); } catch (e) { console.error('connection event error:', e); }
+    }
+    return !event.defaultPrevented;
+  }
+}
+// Listener state lives outside the object so navigator.connection exposes no
+// own properties, as in Chrome.
+const _netInfoStates = new WeakMap();
+function _netInfoState(info) {
+  let state = _netInfoStates.get(info);
+  if (!state) { state = { listeners: [], handlers: {} }; _netInfoStates.set(info, state); }
+  return state;
 }
 _markNative(NetworkInformation);
+_markNative(NetworkInformation.prototype.addEventListener);
+_markNative(NetworkInformation.prototype.removeEventListener);
+_markNative(NetworkInformation.prototype.dispatchEvent);
 globalThis.NetworkInformation = NetworkInformation;
 
 globalThis.ContentIndex = class ContentIndex {};
@@ -7056,12 +7100,23 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
 globalThis.opener = null;
 
 globalThis.Worker = class Worker {
-  constructor(url) {
+  constructor(url, options) {
     this.onmessage = null;
     this.onerror = null;
     this._terminated = false;
     this._listeners = {};
     const worker = this;
+
+    // Module workers (`{type: 'module'}`) cannot run in this classic-script
+    // emulation (`import`/`import.meta` are syntax errors in new Function).
+    // Fail them asynchronously with an error event, as a browser without
+    // module-worker support would: libraries such as pdf.js listen for it and
+    // fall back to running the worker code on the main thread.
+    if (options && options.type === 'module') {
+      worker._terminated = true;
+      setTimeout(() => worker._fireError(new Error('Module workers are not supported')), 0);
+      return;
+    }
 
     let resolvedUrl = url;
     if (typeof url === 'string') {
@@ -7081,7 +7136,7 @@ globalThis.Worker = class Worker {
           const resp = await fetch(resolvedUrl);
           worker._code = await resp.text();
           if (!worker._terminated) worker._autoRun();
-        } catch(e) { if (worker.onerror) worker.onerror(e); }
+        } catch(e) { worker._fireError(e); }
       })();
     }
   }
@@ -7131,7 +7186,22 @@ globalThis.Worker = class Worker {
       fn(scope, scope.postMessage, scope.addEventListener, scope.close);
     } catch(e) {
       console.error('Worker error:', e.message);
-      if (worker.onerror) worker.onerror(e);
+      worker._fireError(e);
+    }
+  }
+  // Deliver an ErrorEvent-like object to onerror and to 'error' listeners
+  // (previously only onerror was called, so addEventListener('error') users
+  // never learned that the worker failed).
+  _fireError(e) {
+    const evt = {
+      type: 'error', target: this, currentTarget: this, error: e,
+      message: (e && e.message) || String(e), filename: '', lineno: 0, colno: 0,
+      defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {}, stopImmediatePropagation() {},
+    };
+    if (typeof this.onerror === 'function') { try { this.onerror(evt); } catch (_) {} }
+    for (const h of (this._listeners['error'] || []).slice()) {
+      try { typeof h === 'function' ? h(evt) : h.handleEvent(evt); } catch (_) {}
     }
   }
   postMessage(data) {
@@ -7148,7 +7218,7 @@ globalThis.Worker = class Worker {
         else if (scope.onmessage) scope.onmessage({ data });
       } catch(e) {
         console.error('Worker error:', e.message);
-        if (worker.onerror) worker.onerror(e);
+        worker._fireError(e);
       }
     }, 0);
   }

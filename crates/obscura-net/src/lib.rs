@@ -1,4 +1,5 @@
 pub mod client;
+pub mod tls;
 pub mod cookies;
 pub mod encoding;
 pub mod interceptor;
