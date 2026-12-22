@@ -1305,10 +1305,12 @@ mod tests {
 
     fn setup_runtime(html: &str) -> ObscuraJsRuntime {
         let dom = parse_html(html);
-        let rt = ObscuraJsRuntime::new();
+        let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(dom);
         rt.set_url("http://example.com/test");
         rt.set_title("Test Page");
+        // Creates `document`, as Page does after the set_* calls.
+        rt.run_page_init();
         rt
     }
 
@@ -1889,11 +1891,11 @@ mod tests {
         drop(rt2);
 
         if let Some(dom) = dom1 {
-            let rt1b = ObscuraJsRuntime::new();
+            let mut rt1b = ObscuraJsRuntime::new();
             rt1b.set_dom(dom);
             rt1b.set_url("http://example.com");
             rt1b.set_title("Page1");
-            let mut rt1b = rt1b;
+            rt1b.run_page_init();
             let title1b = rt1b.evaluate("document.querySelector('h1').textContent").unwrap();
             assert_eq!(title1b, serde_json::json!("Page1"));
         }
@@ -2023,11 +2025,12 @@ mod tests {
     fn setup_runtime_with_cookies(html: &str) -> (ObscuraJsRuntime, std::sync::Arc<obscura_net::CookieJar>) {
         let dom = obscura_dom::parse_html(html);
         let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
-        let rt = ObscuraJsRuntime::new();
+        let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(dom);
         rt.set_url("http://example.com/test");
         rt.set_title("Test Page");
         rt.set_cookie_jar(jar.clone());
+        rt.run_page_init();
         (rt, jar)
     }
 
@@ -2601,6 +2604,30 @@ mod tests {
         assert_eq!(result, serde_json::json!(["function", "function"]));
     }
 
+    #[test]
+    fn navigator_connection_delivers_events_to_listeners() {
+        let mut rt = setup_runtime("<div></div>");
+        let result = rt
+            .evaluate(
+                r#"
+                const c = navigator.connection, log = [];
+                const fn = () => log.push('fn');
+                c.addEventListener('change', fn);
+                c.addEventListener('change', fn); // duplicates are ignored
+                c.addEventListener('change', () => log.push('once'), { once: true });
+                c.addEventListener('change', { handleEvent(e) { log.push(e.type); } });
+                c.onchange = function () { log.push(this === c ? 'on' : 'bad this'); };
+                c.dispatchEvent(new Event('change'));
+                c.removeEventListener('change', fn);
+                c.onchange = null;
+                c.dispatchEvent(new Event('change'));
+                return [log.join(), Object.keys(c).length];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["fn,once,change,on,change", 0]));
+    }
+
     /// Regression test for #285: DDoS-Guard's challenge calls
     /// `t.insertAdjacentText(...)` and dies with `TypeError: ... is not a
     /// function` because `Element.prototype.insertAdjacentText` was missing.
@@ -2712,7 +2739,7 @@ mod tests {
         // through its controller, piped through TextEncoderStream.
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
-            .call_function_on(
+            .call_function_on_for_cdp(
                 r#"async () => {
                     let ctrl;
                     const s = new ReadableStream({ start(c) { ctrl = c; } })
@@ -2730,7 +2757,8 @@ mod tests {
                 }"#,
                 None,
                 &[],
-                true,
+                true, // return_by_value
+                true, // await_promise
             )
             .await
             .unwrap();
@@ -2741,7 +2769,7 @@ mod tests {
     async fn streams_decoder_joins_split_utf8_and_tee_pull() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
-            .call_function_on(
+            .call_function_on_for_cdp(
                 r#"async () => {
                     const bytes = new TextEncoder().encode('\u20ac!');
                     const src = ReadableStream.from([bytes.slice(0, 1), bytes.slice(1, 2), bytes.slice(2)]);
@@ -2754,7 +2782,8 @@ mod tests {
                 }"#,
                 None,
                 &[],
-                true,
+                true, // return_by_value
+                true, // await_promise
             )
             .await
             .unwrap();
