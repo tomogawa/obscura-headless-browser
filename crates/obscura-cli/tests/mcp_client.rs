@@ -238,7 +238,8 @@ fn test_evaluate_math() {
 #[test]
 fn test_wait_for_selector() {
     let mut c = McpClient::spawn();
-    c.tool("browser_navigate", serde_json::json!({"url": "https://example.com"}));
+    // Inline page: example.com's markup changes (it no longer has an <h1>).
+    c.tool("browser_navigate", serde_json::json!({"url": "data:text/html,<h1>Hello</h1>"}));
 
     let resp = c.tool(
         "browser_wait_for",

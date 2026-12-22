@@ -3142,12 +3142,56 @@ class NetworkInformation {
   get rtt() { return 50; }
   get saveData() { return false; }
   get type() { return 'wifi'; }
-  get onchange() { return null; }
-  set onchange(v) {}
-  get ontypechange() { return null; }
-  set ontypechange(v) {}
+  get onchange() { return _netInfoState(this).handlers.change || null; }
+  set onchange(v) { _netInfoState(this).handlers.change = typeof v === 'function' ? v : null; }
+  get ontypechange() { return _netInfoState(this).handlers.typechange || null; }
+  set ontypechange(v) { _netInfoState(this).handlers.typechange = typeof v === 'function' ? v : null; }
+  addEventListener(type, listener, options) {
+    if (typeof listener !== 'function' && (typeof listener !== 'object' || listener === null)) return;
+    const list = _netInfoState(this).listeners;
+    type = String(type);
+    const capture = typeof options === 'object' && options ? !!options.capture : !!options;
+    if (list.some(l => l.type === type && l.listener === listener && l.capture === capture)) return;
+    list.push({ type, listener, capture, once: !!(options && options.once) });
+  }
+  removeEventListener(type, listener, options) {
+    const list = _netInfoState(this).listeners;
+    type = String(type);
+    const capture = typeof options === 'object' && options ? !!options.capture : !!options;
+    const i = list.findIndex(l => l.type === type && l.listener === listener && l.capture === capture);
+    if (i >= 0) list.splice(i, 1);
+  }
+  dispatchEvent(event) {
+    const { listeners, handlers } = _netInfoState(this);
+    try { event.target = this; event.currentTarget = this; } catch (e) {}
+    for (const l of listeners.filter(l => l.type === event.type)) {
+      if (!listeners.includes(l)) continue; // removed by an earlier listener
+      if (l.once) listeners.splice(listeners.indexOf(l), 1);
+      try {
+        if (typeof l.listener === 'function') l.listener.call(this, event);
+        else l.listener.handleEvent(event);
+      } catch (e) { console.error('connection event error:', e); }
+      if (event._immediatePropagationStopped) return !event.defaultPrevented;
+    }
+    const handler = handlers[event.type];
+    if (handler) {
+      try { handler.call(this, event); } catch (e) { console.error('connection event error:', e); }
+    }
+    return !event.defaultPrevented;
+  }
+}
+// Listener state lives outside the object so navigator.connection exposes no
+// own properties, as in Chrome.
+const _netInfoStates = new WeakMap();
+function _netInfoState(info) {
+  let state = _netInfoStates.get(info);
+  if (!state) { state = { listeners: [], handlers: {} }; _netInfoStates.set(info, state); }
+  return state;
 }
 _markNative(NetworkInformation);
+_markNative(NetworkInformation.prototype.addEventListener);
+_markNative(NetworkInformation.prototype.removeEventListener);
+_markNative(NetworkInformation.prototype.dispatchEvent);
 globalThis.NetworkInformation = NetworkInformation;
 
 globalThis.ContentIndex = class ContentIndex {};
